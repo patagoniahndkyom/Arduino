@@ -1,0 +1,471 @@
+これまでの構築内容、確定したハードウェア配線、Arduino IDEの設定注意点、およびコンパイルエラー箇所を完全に修正した最終決定版プログラムを整理しました。
+
+1. ハードウェア構成・確定配線表
+
+SPI通信の衝突や電圧降下を防ぐため、外付けmicroSDカードモジュールを使用し、TFT液晶側のMISO（SDO）を未接続にする構成で確定しています。
+
+① TFT液晶・外付けmicroSDモジュール（SPI共通バス）
+
+
+接続先	モジュール側ピン	Freenove ESP32-S3 ピン	備考
+TFT液晶	VCC	5V	基板レギュレータ経由の電圧降下防止のため5V接続
+TFT液晶	GND	GND	
+TFT液晶	CS	GPIO 10	
+TFT液晶	RESET	GPIO 6	
+TFT液晶	DC (RS)	GPIO 7	
+TFT液晶	SDI (MOSI)	GPIO 11	外付けSDのMOSIと並列接続
+TFT液晶	SCK	GPIO 12	外付けSDのSCKと並列接続
+TFT液晶	LED (BL)	3.3V	バックライト常時点灯
+TFT液晶	SDO (MISO)	未接続	重要：SDカードとの信号衝突防止のため抜く
+外付けSD	VCC	5V (または 3.3V)	モジュールの仕様に合わせる（レギュレータ付なら5V）
+外付けSD	GND	GND	
+外付けSD	CS	GPIO 4	
+外付けSD	MOSI	GPIO 11	TFTのMOSIと並列接続
+外付けSD	SCK	GPIO 12	TFTのSCKと並列接続
+外付けSD	MISO	GPIO 13	
+
+
+② 8個のタクトスイッチ（すべて片側をGPIO、もう片側を共通GNDへ接続）
+
+
+スイッチ	操作機能	Freenove ESP32-S3 ピン	動作仕様
+SW 1	西暦年：次の年（未来へ）	GPIO 37	存在する年の先頭月へ移動（※PSRAM無効設定必須）
+SW 2	西暦年：前の年（過去へ）	GPIO 38	存在する年の先頭月へ移動
+SW 3	月別フォルダ：次の月	GPIO 39	存在する次のYYYYMMフォルダへ移動
+SW 4	月別フォルダ：前の月	GPIO 40	存在する前のYYYYMMフォルダへ移動
+SW 5	画像ファイル：次の画像	GPIO 41	末尾なら次フォルダの先頭画像へ
+SW 6	画像ファイル：前の画像	GPIO 42	先頭なら前フォルダの末尾画像へ
+SW 7	先頭フォルダの先頭画像へ	GPIO 2	最も古いYYYYMMフォルダの1枚目へジャンプ
+SW 8	最終フォルダの先頭画像へ	GPIO 1	最も新しいYYYYMMフォルダの1枚目へジャンプ
+
+
+2. Arduino IDE 設定チェックリスト（コンパイル・動作エラー防止）
+
+書き込む前に、Arduino IDEの上部メニュー 「ツール」 で以下を確認してください。
+・ Board: ESP32S3 Dev Module
+・ USB CDC On Boot: Enabled（シリアルモニタを使う場合）
+・ Flash Size: 8MB (64Mb) または 16MB (128Mb)（お手持ちのボードに合わせる）
+・ Partition Scheme: 8M with spiffs または Default 4MB with spiffs（※ここが空欄だと partitions.csv エラーになります）
+・ PSRAM: Disabled（無効）（※GPIO 37をスイッチとして使うため必須）
+・ 書き込み後の動作: 書き込み完了後に waiting for download のまま止まる場合は、ボード上の 「RST」ボタン を1回押して起動させてください。
+
+3. 確定版フルプログラム（コンパイルエラー修正済み・完全版）
+
+・ SDカード構成: FAT32フォーマット直下に YYYYMM 形式の6桁数字フォルダ（例：202502）を作成し、その中に 001.bmp などの24-bit非圧縮BMP（320×240 または 240×320）を保存します。
+・ 機能一覧: 起動時ランダムフォルダ選択 / 5秒間隔の自動スライドショー / 縦横自動回転 / 上部2倍サイズ文字オーバーレイ表示（202502/001.bmp と 1/15）。
+cpp
+#include <SPI.h>
+#include <SD.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <vector>
+#include <algorithm>
+
+// ==========================================
+// 【設定項目】
+// ==========================================
+#define SLIDE_INTERVAL_SEC  5    // 自動切り替え秒数（5秒）
+
+// 画面の向き設定（逆さまになる場合は 1⇔3、0⇔2 で入れ替え）
+#define ROTATION_LANDSCAPE  1    // 横型 (320x240)
+#define ROTATION_PORTRAIT   0    // 縦型 (240x320)
+
+// ==========================================
+// ピン定義（TFT・SD）
+// ==========================================
+#define SPI_SCK   12
+#define SPI_MOSI  11
+#define SPI_MISO  13
+
+#define TFT_CS    10
+#define TFT_DC     7
+#define TFT_RST    6
+
+#define SD_CS      4
+
+// ==========================================
+// タクトスイッチ ピン定義（確定版）
+// ==========================================
+#define SW_YEAR_NEXT   37  // SW 1: 西暦年：次（未来へ）
+#define SW_YEAR_PREV   38  // SW 2: 西暦年：前（過去へ）
+#define SW_MONTH_NEXT  39  // SW 3: 月別フォルダ：次
+#define SW_MONTH_PREV  40  // SW 4: 月別フォルダ：前
+#define SW_IMG_NEXT    41  // SW 5: 画像ファイル：次
+#define SW_IMG_PREV    42  // SW 6: 画像ファイル：前
+#define SW_FIRST_JUMP  2   // SW 7: 先頭フォルダの先頭画像へ
+#define SW_LAST_JUMP   1   // SW 8: 最終フォルダの先頭画像へ
+
+const uint8_t SW_PINS[8] = {
+  SW_YEAR_NEXT, SW_YEAR_PREV,
+  SW_MONTH_NEXT, SW_MONTH_PREV,
+  SW_IMG_NEXT, SW_IMG_PREV,
+  SW_FIRST_JUMP, SW_LAST_JUMP
+};
+
+Adafruit_ILI9341 tft = Adafruit_ILI9341(&SPI, TFT_DC, TFT_CS, TFT_RST);
+
+std::vector<String> validFolders;
+std::vector<String> fileList;
+
+int currentFolderIdx = 0;
+int currentFileIdx = 0;
+unsigned long lastSlideTime = 0;
+unsigned long lastButtonTime = 0;
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  for (int i = 0; i < 8; i++) {
+    pinMode(SW_PINS[i], INPUT_PULLUP);
+  }
+
+  pinMode(TFT_CS, OUTPUT);
+  digitalWrite(TFT_CS, HIGH);
+  pinMode(SD_CS, OUTPUT);
+  digitalWrite(SD_CS, HIGH);
+
+  SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, SD_CS);
+
+  if (!SD.begin(SD_CS, SPI, 4000000)) {
+    Serial.println("SDカード初期化失敗");
+    while (1);
+  }
+
+  tft.begin(20000000);
+  tft.setRotation(ROTATION_LANDSCAPE);
+  tft.fillScreen(ILI9341_BLACK);
+
+  scanValidFolders();
+  if (validFolders.empty()) {
+    showError("No valid folders/BMPs!");
+    while (1);
+  }
+
+  currentFolderIdx = esp_random() % validFolders.size();
+  loadFolderFiles(validFolders[currentFolderIdx]);
+  currentFileIdx = 0;
+
+  displayCurrentImage();
+  lastSlideTime = millis();
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  if (now - lastButtonTime > 250) {
+    bool actionTriggered = false;
+
+    if (digitalRead(SW_YEAR_NEXT) == LOW) {
+      moveYear(1);
+      actionTriggered = true;
+    } else if (digitalRead(SW_YEAR_PREV) == LOW) {
+      moveYear(-1);
+      actionTriggered = true;
+    } else if (digitalRead(SW_MONTH_NEXT) == LOW) {
+      moveMonth(1);
+      actionTriggered = true;
+    } else if (digitalRead(SW_MONTH_PREV) == LOW) {
+      moveMonth(-1);
+      actionTriggered = true;
+    } else if (digitalRead(SW_IMG_NEXT) == LOW) {
+      moveImage(1);
+      actionTriggered = true;
+    } else if (digitalRead(SW_IMG_PREV) == LOW) {
+      moveImage(-1);
+      actionTriggered = true;
+    } else if (digitalRead(SW_FIRST_JUMP) == LOW) {
+      jumpToEdgeFolder(true);
+      actionTriggered = true;
+    } else if (digitalRead(SW_LAST_JUMP) == LOW) {
+      jumpToEdgeFolder(false);
+      actionTriggered = true;
+    }
+
+    if (actionTriggered) {
+      lastButtonTime = millis();
+      lastSlideTime = millis();
+    }
+  }
+
+  if (now - lastSlideTime >= (unsigned long)SLIDE_INTERVAL_SEC * 1000UL) {
+    moveImage(1);
+    lastSlideTime = millis();
+  }
+}
+
+void moveYear(int dir) {
+  int total = validFolders.size();
+  if (total <= 1) return;
+
+  String currentYear = validFolders[currentFolderIdx].substring(0, 4);
+
+  if (dir > 0) {
+    for (int i = 1; i <= total; i++) {
+      int idx = (currentFolderIdx + i) % total;
+      String targetYear = validFolders[idx].substring(0, 4);
+      if (targetYear != currentYear) {
+        int firstMonthIdx = idx;
+        while (firstMonthIdx > 0 && validFolders[firstMonthIdx - 1].substring(0, 4) == targetYear) {
+          firstMonthIdx--;
+        }
+        currentFolderIdx = firstMonthIdx;
+        loadFolderFiles(validFolders[currentFolderIdx]);
+        currentFileIdx = 0;
+        displayCurrentImage();
+        return;
+      }
+    }
+  } else {
+    for (int i = 1; i <= total; i++) {
+      int idx = (currentFolderIdx - i + total) % total;
+      String targetYear = validFolders[idx].substring(0, 4);
+      if (targetYear != currentYear) {
+        int firstMonthIdx = idx;
+        while (firstMonthIdx > 0 && validFolders[firstMonthIdx - 1].substring(0, 4) == targetYear) {
+          firstMonthIdx--;
+        }
+        currentFolderIdx = firstMonthIdx;
+        loadFolderFiles(validFolders[currentFolderIdx]);
+        currentFileIdx = 0;
+        displayCurrentImage();
+        return;
+      }
+    }
+  }
+}
+
+void moveMonth(int dir) {
+  int total = validFolders.size();
+  currentFolderIdx = (currentFolderIdx + dir + total) % total;
+  loadFolderFiles(validFolders[currentFolderIdx]);
+  currentFileIdx = 0;
+  displayCurrentImage();
+}
+
+void moveImage(int dir) {
+  int totalFolders = validFolders.size();
+  currentFileIdx += dir;
+
+  if (currentFileIdx >= (int)fileList.size()) {
+    currentFolderIdx = (currentFolderIdx + 1) % totalFolders;
+    loadFolderFiles(validFolders[currentFolderIdx]);
+    currentFileIdx = 0;
+  } else if (currentFileIdx < 0) {
+    currentFolderIdx = (currentFolderIdx - 1 + totalFolders) % totalFolders;
+    loadFolderFiles(validFolders[currentFolderIdx]);
+    currentFileIdx = fileList.size() - 1;
+  }
+
+  displayCurrentImage();
+}
+
+void jumpToEdgeFolder(bool isFirst) {
+  currentFolderIdx = isFirst ? 0 : (validFolders.size() - 1);
+  loadFolderFiles(validFolders[currentFolderIdx]);
+  currentFileIdx = 0;
+  displayCurrentImage();
+}
+
+void scanValidFolders() {
+  std::vector<String> candidates;
+  File root = SD.open("/");
+  if (!root) return;
+
+  File entry = root.openNextFile();
+  while (entry) {
+    if (entry.isDirectory()) {
+      String name = String(entry.name());
+      if (name.startsWith("/")) name = name.substring(1);
+      if (isSixDigits(name)) {
+        candidates.push_back(name);
+      }
+    }
+    entry.close();
+    entry = root.openNextFile();
+  }
+  root.close();
+
+  std::sort(candidates.begin(), candidates.end());
+
+  validFolders.clear();
+  for (const String& folder : candidates) {
+    loadFolderFiles(folder);
+    if (!fileList.empty()) {
+      validFolders.push_back(folder);
+    }
+  }
+}
+
+void loadFolderFiles(const String& folderName) {
+  fileList.clear();
+  String path = "/" + folderName;
+  File dir = SD.open(path);
+  if (!dir) return;
+
+  File entry = dir.openNextFile();
+  while (entry) {
+    if (!entry.isDirectory()) {
+      String name = String(entry.name());
+      int slashIdx = name.lastIndexOf('/');
+      if (slashIdx >= 0) name = name.substring(slashIdx + 1);
+
+      String lowerName = name;
+      lowerName.toLowerCase();
+      if (!name.startsWith(".") && lowerName.endsWith(".bmp")) {
+        fileList.push_back(name);
+      }
+    }
+    entry.close();
+    entry = dir.openNextFile();
+  }
+  dir.close();
+
+  std::sort(fileList.begin(), fileList.end());
+}
+
+bool isSixDigits(const String& s) {
+  if (s.length() != 6) return false;
+  for (int i = 0; i < 6; i++) {
+    if (!isDigit(s[i])) return false;
+  }
+  return true;
+}
+
+void displayCurrentImage() {
+  String folderName = validFolders[currentFolderIdx];
+  String fileName = fileList[currentFileIdx];
+  String fullPath = "/" + folderName + "/" + fileName;
+
+  if (drawBmpAutoRotate(fullPath.c_str())) {
+    drawOverlayInfo(folderName, fileName, currentFileIdx + 1, fileList.size());
+  }
+}
+
+void drawOverlayInfo(const String& folder, const String& file, int currentNum, int totalNum) {
+  String leftText = folder + "/" + file;
+  String rightText = String(currentNum) + "/" + String(totalNum);
+
+  int16_t screenW = tft.width();
+
+  tft.fillRect(0, 0, screenW, 22, ILI9341_BLACK);
+
+  tft.setTextSize(2);
+  tft.setTextColor(ILI9341_WHITE);
+
+  tft.setCursor(4, 3);
+  tft.print(leftText);
+
+  int16_t x1, y1;
+  uint16_t w, h;
+  tft.getTextBounds(rightText, 0, 0, &x1, &y1, &w, &h);
+  tft.setCursor(screenW - w - 4, 3);
+  tft.print(rightText);
+}
+
+bool drawBmpAutoRotate(const char *filename) {
+  File bmpFile = SD.open(filename);
+  if (!bmpFile) return false;
+
+  if (read16(bmpFile) != 0x4D42) {
+    bmpFile.close();
+    return false;
+  }
+
+  read32(bmpFile);
+  read32(bmpFile);
+  uint32_t bmpImageoffset = read32(bmpFile);
+  read32(bmpFile);
+
+  int32_t bmpWidth  = read32(bmpFile);
+  int32_t bmpHeight = read32(bmpFile);
+
+  if (read16(bmpFile) != 1 || read16(bmpFile) != 24 || read32(bmpFile) != 0) {
+    bmpFile.close();
+    return false;
+  }
+
+  bool flip = true;
+  if (bmpHeight < 0) {
+    bmpHeight = -bmpHeight;
+    flip = false;
+  }
+
+  if (bmpWidth >= bmpHeight) {
+    tft.setRotation(ROTATION_LANDSCAPE);
+  } else {
+    tft.setRotation(ROTATION_PORTRAIT);
+  }
+
+  uint32_t rowSize = (bmpWidth * 3 + 3) & ~3;
+  int16_t w = bmpWidth;
+  int16_t h = bmpHeight;
+  if (w > tft.width())  w = tft.width();
+  if (h > tft.height()) h = tft.height();
+
+  int16_t offsetX = (tft.width() - w) / 2;
+  int16_t offsetY = (tft.height() - h) / 2;
+  if (offsetX > 0 || offsetY > 0) {
+    tft.fillScreen(ILI9341_BLACK);
+  }
+
+  uint8_t sdbuffer[rowSize];
+  uint16_t lineBuffer[w];
+
+  tft.startWrite();
+  tft.setAddrWindow(offsetX, offsetY, w, h);
+  tft.endWrite();
+
+  for (int16_t row = 0; row < h; row++) {
+    uint32_t pos = bmpImageoffset + (flip ? (bmpHeight - 1 - row) * rowSize : row * rowSize);
+    bmpFile.seek(pos);
+    bmpFile.read(sdbuffer, rowSize);
+
+    for (int16_t col = 0; col < w; col++) {
+      uint8_t b = sdbuffer[col * 3];
+      uint8_t g = sdbuffer[col * 3 + 1];
+      uint8_t r = sdbuffer[col * 3 + 2];
+      lineBuffer[col] = tft.color565(r, g, b);
+    }
+
+    tft.startWrite();
+    tft.writePixels(lineBuffer, w);
+    tft.endWrite();
+  }
+
+  bmpFile.close();
+  return true;
+}
+
+void showError(const char* msg) {
+  tft.fillScreen(ILI9341_BLACK);
+コードは注意してご使用ください。
+tft.setCursor(10, 10);
+tft.setTextColor(ILI9341_RED);
+tft.setTextSize(2);
+tft.println(msg);
+Serial.println(msg);
+}
+uint16_t read16(File &f) {
+uint16_t result;
+uint8_t *p = (uint8_t *)&result;
+p[0] = f.read();
+p[1] = f.read();
+return result;
+}
+uint32_t read32(File &f) {
+uint32_t result;
+uint8_t *p = (uint8_t *)&result;
+p[0] = f.read();
+p[1] = f.read();
+p[2] = f.read();
+p[3] = f.read();
+return result;
+}
+
+<FollowUp>
+この決定版プログラムを書き込んで動作させた後、さらに調整や機能追加が必要になりましたらいつでもお知らせください。
+
+* **実機動作後の微調整**（画面の向き・反転の修正、文字色の変更など）
+* **追加機能の実装**（スライドショーの一時停止／再開、ボタン長押しによる連続スキップなど）
+</FollowUp>

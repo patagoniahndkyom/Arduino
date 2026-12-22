@@ -1,0 +1,152 @@
+Arduino unoで制御してDFPlayer Miniで初期局番は1番目を自動再生するが、10個のタクトスイッチのn番目を押すと(n-1)*10+1番目の曲を即座に切り替えて再生し、操作なしだとそのまま継続して順番通り再生していく、また、音量が大きくなると小さくなるタクトスイッチを2個追加し、また、次の曲と前の曲に移動するタクトスイッチを2個追加する。初期のボリュームは25とする。
+
+
+
+AI による概要
+
+10個のフォルダー/グループ選択ボタン（1, 11, 21...91番目）、音量調整ボタン2個、曲送り/戻しボタン2個の計14個のタクトスイッチをArduino UnoとDFPlayer Miniで制御する方法を解説します。
+Arduino Unoのデジタルピン（D0～D13）とアナログピン（A0～A5、デジタルピンとして使用可能）をフル活用して実現します。
+
+1. ピン割り当て（配線）
+
+すべてのスイッチは、片方をArduinoのピン、もう片方をGNDに接続します（Arduinoの内部プルアップ抵抗 INPUT_PULLUP を使用するため外付け抵抗は不要です）。
+
+DFPlayer Mini との接続
+
+・ DFPlayer VCC → Arduino 5V
+・ DFPlayer GND → Arduino GND
+・ DFPlayer TX → Arduino D10
+・ DFPlayer RX → 1kΩの抵抗を介して Arduino D11（ノイズ・故障防止）
+・ DFPlayer SPK_1 / SPK_2 → スピーカーへ
+
+タクトスイッチ 14個の接続
+
+
+機能	スイッチ番号 (n)	再生される曲番号	接続するArduinoピン
+曲グループ選択	スイッチ 1	1番目	D2
+	スイッチ 2	11番目	D3
+	スイッチ 3	21番目	D4
+	スイッチ 4	31番目	D5
+	スイッチ 5	41番目	D6
+	スイッチ 6	51番目	D7
+	スイッチ 7	61番目	D8
+	スイッチ 8	71番目	D9
+	スイッチ 9	81番目	D12
+	スイッチ 10	91番目	D13
+音量アップ	音量 ＋	－	A0
+音量ダウン	音量 －	－	A1
+次の曲	次へ（NEXT）	現在の曲 + 1	A2
+前の曲	前へ（PREV）	現在の曲 - 1	A3
+
+※ D0, D1はPCとのシリアル通信用、D10, D11はDFPlayerとの通信用に使うため空けています。
+
+2. SDカード内のファイル準備
+
+SDカードのルート（一番上の階層）に、以下の名前でMP3ファイルを保存してください。
+・ 0001.mp3, 0002.mp3, ..., 0011.mp3, ..., 0091.mp3, ...
+
+3. Arduino スケッチ（プログラム）
+
+事前にArduino IDEのライブラリマネージャから DFRobotDFPlayerMini をインストールしてください。
+cpp
+#include <SoftwareSerial.h>
+#include <DFRobotDFPlayerMini.h>
+
+// DFPlayerとの通信ピン設定 (RX=10, TX=11)
+SoftwareSerial mySoftwareSerial(10, 11);
+DFRobotDFPlayerMini myDFPlayer;
+
+// 10個の曲選択スイッチのピン配列 (n=1～10)
+const int trackBtns[10] = {2, 3, 4, 5, 6, 7, 8, 9, 12, 13};
+
+// 機能スイッチのピン設定
+const int btnVolUp   = A0; // 音量アップ
+const int btnVolDown = A1; // 音量ダウン
+const int btnNext    = A2; // 次の曲
+const int btnPrev    = A3; // 前の曲
+
+int currentVolume = 25; // 初期ボリュームは25 (0～30)
+
+void setup() {
+  mySoftwareSerial.begin(9600);
+  Serial.begin(115200);
+
+  // 全スイッチを内蔵プルアップ入力に設定
+  for (int i = 0; i < 10; i++) {
+    pinMode(trackBtns[i], INPUT_PULLUP);
+  }
+  pinMode(btnVolUp, INPUT_PULLUP);
+  pinMode(btnVolDown, INPUT_PULLUP);
+  pinMode(btnNext, INPUT_PULLUP);
+  pinMode(btnPrev, INPUT_PULLUP);
+
+  // DFPlayerの初期化
+  if (!myDFPlayer.begin(mySoftwareSerial)) {
+    Serial.println(F("DFPlayerの初期化に失敗しました。配線やSDカードを確認してください。"));
+    while (true);
+  }
+
+  myDFPlayer.volume(currentVolume); // 初期音量25をセット
+  delay(200);
+  
+  // 初期曲番：1番目を自動再生
+  myDFPlayer.play(1);
+}
+
+void loop() {
+  // 1. 10個の曲選択スイッチの監視
+  for (int i = 0; i < 10; i++) {
+    if (digitalRead(trackBtns[i]) == LOW) {
+      int n = i + 1;                   // スイッチ番号 (1～10)
+      int targetTrack = (n - 1) * 10 + 1; // 計算式: (n-1)*10+1
+      
+      myDFPlayer.play(targetTrack);    // 即座に切り替えて再生
+      delay(300);                      // チャタリング（二重押し）防止
+    }
+  }
+
+  // 2. 音量アップスイッチ
+  if (digitalRead(btnVolUp) == LOW) {
+    if (currentVolume < 30) {
+      currentVolume++;
+      myDFPlayer.volume(currentVolume);
+    }
+    delay(200);
+  }
+
+  // 3. 音量ダウンスイッチ
+  if (digitalRead(btnVolDown) == LOW) {
+    if (currentVolume > 0) {
+      currentVolume--;
+      myDFPlayer.volume(currentVolume);
+    }
+    delay(200);
+  }
+
+  // 4. 次の曲スイッチ
+  if (digitalRead(btnNext) == LOW) {
+    myDFPlayer.next();
+    delay(300);
+  }
+
+  // 5. 前の曲スイッチ
+  if (digitalRead(btnPrev) == LOW) {
+    myDFPlayer.previous();
+    delay(300);
+  }
+
+  // 6. 操作なしの場合：曲の終了を検知して順番通り自動再生
+  if (myDFPlayer.available()) {
+    if (myDFPlayer.readType() == DFPlayerPlayFinished) {
+      myDFPlayer.next(); // 次の番号の曲を再生
+    }
+  }
+}
+コードは注意してご使用ください。
+
+動作のポイント
+
+・ 連続再生の仕組み: myDFPlayer.play(番号) は通常1曲再生すると停止しますが、loop() 内の最後にある DFPlayerPlayFinished（再生終了イベント）を検知して自動で myDFPlayer.next() を呼ぶことで、操作がない限り順番通りに継続再生されます。
+・ D13ピンについて: Arduino UnoのD13ピンにはオンボードLEDが接続されていますが、内蔵プルアップを使用しているためスイッチ入力として問題なく動作します（スイッチを押すとボード上の「L」LEDが消灯します）。
+現在の回路に曲番号を表示する7セグメントLEDなども追加予定でしょうか？もし追加される場合は、残りのピン数（A4, A5のみ）では足りなくなるため、シフトレジスタ（74HC595）やI2C接続のディスプレイを使った省ピン配線への変更案をご提案できます。
+パーソナライズなしで試す
